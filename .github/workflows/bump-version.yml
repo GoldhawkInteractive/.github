@@ -8,6 +8,11 @@ on:
         description: "Expects: \"auto\", \"major\", \"minor\", \"patch\", or a version of the form X.Y.Z. \"auto\" picks patch on release-N.N.x, minor on release-N.x.y, otherwise major."
         type: string
         default: "auto"
+      content_packs:
+        required: false
+        description: "Optional. Comma-separated DLC packs to bump (e.g. \"dlc_1\" or \"dlc_1,dlc_2\"). Core + tutorial always track the game version; a DLC bumps only if listed here. Empty = no DLC bump."
+        type: string
+        default: ""
 
 jobs:
   bump:
@@ -30,6 +35,7 @@ jobs:
         id: bump
         env:
           RELEASE_INPUT: ${{ inputs.release }}
+          CONTENT_PACKS: ${{ inputs.content_packs }}
         run: |
           node <<'NODE'
           const fs = require('fs');
@@ -110,20 +116,74 @@ jobs:
             fs.writeFileSync(settingsPath, updated, 'utf8');
           }
 
-          // Core content-pack manifest: mirror VERSION into the pack's asset.Version so
-          // dependents (DLCs, mods) can express "needs game >= X" via the standard dependency
-          // range. Path is X2-assets-relative; the conditional makes this a no-op in repos
-          // that don't host the manifest (same pattern as versioning.json / package.json above).
-          // Surgical regex preserves the file's existing indentation/line endings — top-level
-          // lowercase "version" is left untouched (it's the manifest format version, not the
-          // pack version).
-          const packManifestPath = 'xenonauts/manifest.json';
-          if (fs.existsSync(packManifestPath)) {
-            const text = fs.readFileSync(packManifestPath, 'utf8');
-            const updated = text.replace(/("Version"\s*:\s*)"[^"]*"/, `$1"${newVersion}"`);
-            if (updated !== text) {
-              fs.writeFileSync(packManifestPath, updated, 'utf8');
-            }
+          // Content-pack manifests (X2-assets-relative; each guarded by existence — a no-op in
+          // repos that don't host them). CORE and the TUTORIAL always mirror the game VERSION
+          // (the tutorial is part of the base game). A DLC bumps ONLY if named in content_packs:
+          // its OWN asset.Version advances on its independent semver line by the SAME release type
+          // as the game bump, and its dependency-on-core floor is set to the game VERSION.
+          // Unselected DLCs are left completely untouched. Surgical raw-text regex preserves the
+          // UTF-8 BOM, 4-space indent and "$t" keys, and leaves the top-level lowercase "version"
+          // untouched (it's the manifest format version, not the pack version).
+          const selectedDlc = new Set(
+            (process.env.CONTENT_PACKS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+          );
+
+          // Effective bump type from the version delta (highest changed segment); works for X.Y.Z overrides.
+          const bumpType = (from, to) => {
+            const a = from.split('.').map(Number), b = to.split('.').map(Number);
+            if (a[0] !== b[0]) return 'major';
+            if (a[1] !== b[1]) return 'minor';
+            if (a[2] !== b[2]) return 'patch';
+            return null;
+          };
+          const dlcType = bumpType(current, newVersion);
+
+          // asset.Version is uniquely anchored by the trailing ,"$t":"14" (asset-object close) —
+          // this distinguishes it from the dependency's own "Version" earlier in the file.
+          const ASSET_VER_RE = /("Version"\s*:\s*)"([^"]*)"(\s*,\s*"\$t"\s*:\s*"14")/;
+          const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+          // Core: asset.Version := game version; also capture the core UID for dependency matching.
+          const CORE_MANIFEST = 'xenonauts/manifest.json';
+          let coreUID = null;
+          if (fs.existsSync(CORE_MANIFEST)) {
+            const text = fs.readFileSync(CORE_MANIFEST, 'utf8');
+            const m = text.match(/"UID"\s*:\s*"([0-9a-fA-F-]{36})"/);   // first UID = the asset UID
+            coreUID = m ? m[1] : null;
+            const updated = text.replace(ASSET_VER_RE, `$1"${newVersion}"$3`);
+            if (updated !== text) fs.writeFileSync(CORE_MANIFEST, updated, 'utf8');
+          }
+
+          // Set a non-core pack's dependency-on-core floor := game version. [^}]*? keeps the match
+          // inside the single dependency object.
+          const bumpDepFloor = text => {
+            if (!coreUID) return text;
+            const depRe = new RegExp('("UID"\\s*:\\s*"' + escapeRe(coreUID) + '"[^}]*?"Version"\\s*:\\s*)"[^"]*"');
+            return text.replace(depRe, `$1"${newVersion}"`);
+          };
+
+          // Tutorial: own asset.Version tracks the game version (like core); floor := game version.
+          const TUTORIAL_MANIFEST = 'xenonauts-tutorial/manifest.json';
+          if (fs.existsSync(TUTORIAL_MANIFEST)) {
+            const original = fs.readFileSync(TUTORIAL_MANIFEST, 'utf8');
+            const text = bumpDepFloor(original.replace(ASSET_VER_RE, `$1"${newVersion}"$3`));
+            if (text !== original) fs.writeFileSync(TUTORIAL_MANIFEST, text, 'utf8');
+          }
+
+          // DLCs: selected (--packs) only. Own asset.Version incs on its independent line by the
+          // game's release type; floor := game version. Unselected → skipped entirely.
+          const DLC_BY_TOKEN = {
+            dlc_1: 'xenonauts_dlc_1/manifest.json',
+            dlc_2: 'xenonauts_dlc_2/manifest.json',
+          };
+          for (const [token, p] of Object.entries(DLC_BY_TOKEN)) {
+            if (!selectedDlc.has(token) || !fs.existsSync(p)) continue;
+            const original = fs.readFileSync(p, 'utf8');
+            let text = original;
+            if (dlcType) text = text.replace(ASSET_VER_RE, (_, pre, cur, post) => `${pre}"${inc(cur, dlcType)}"${post}`);
+            text = bumpDepFloor(text);
+            if (text !== original) fs.writeFileSync(p, text, 'utf8');
+            console.log(`bumped DLC pack ${token}: asset.Version +${dlcType}, core floor -> ${newVersion}`);
           }
 
           fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${newVersion}\n`);

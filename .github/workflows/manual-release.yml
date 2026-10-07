@@ -217,6 +217,9 @@ jobs:
             'versioning.json': { type: 'json', key: 'VERSION' },
             'package.json': { type: 'json', key: 'version' },
             'xenonauts/manifest.json': { type: 'json', path: ['asset', 'Version'] },
+            'xenonauts_dlc_1/manifest.json': { type: 'json', path: ['asset', 'Version'] },
+            'xenonauts_dlc_2/manifest.json': { type: 'json', path: ['asset', 'Version'] },
+            'xenonauts-tutorial/manifest.json': { type: 'json', path: ['asset', 'Version'] },
             'ProjectSettings/ProjectSettings.asset': { type: 'unity' },
           };
 
