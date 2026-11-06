@@ -7,6 +7,11 @@ on:
         description: "Commit SHA to release"
         required: true
         type: string
+      exclude_targets:
+        description: "Optional. Comma-separated merge targets to skip (e.g. \"development,master\" or \"release-7.x.y\"). Each must be a target this release would merge into. Empty = merge into all."
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -57,6 +62,99 @@ jobs:
           }
 
           fs.appendFileSync(process.env.GITHUB_OUTPUT, `name=${version}\n`);
+          NODE
+
+      # Runs before the release branch, card and tag exist, so a bad exclude_targets fails with nothing to undo.
+      - name: Resolve merge targets
+        id: targets
+        env:
+          RELEASE_NAME: ${{ steps.release.outputs.name }}
+          EXCLUDE_TARGETS: ${{ inputs.exclude_targets }}
+        run: |
+          node <<'NODE'
+          const { execFileSync } = require('child_process');
+          const fs = require('fs');
+
+          const { RELEASE_NAME, EXCLUDE_TARGETS } = process.env;
+          const currentBranch = `release-${RELEASE_NAME}`;
+
+          const gitOut = (...args) => execFileSync('git', args, { encoding: 'utf8' });
+
+          const parseSegments = name => {
+            const m = name.match(/^release-(\d+|[xy])\.(\d+|[xy])\.(\d+|[xy])$/);
+            return m ? [m[1], m[2], m[3]] : null;
+          };
+
+          const currentSegs = parseSegments(currentBranch);
+          if (!currentSegs || currentSegs.some(s => !/^\d+$/.test(s))) {
+            console.error(`Current release branch ${currentBranch} must have numeric segments.`);
+            process.exit(1);
+          }
+          const cur = currentSegs.map(Number);
+
+          const isMergeTarget = name => {
+            if (name === currentBranch) return false;
+            const segs = parseSegments(name);
+            if (!segs) return false;
+            for (let i = 0; i < 3; i++) {
+              const seg = segs[i];
+              if (seg === 'x' || seg === 'y') {
+                // wildcard at major or minor -> ancestor (merge); at patch with prior numeric matches -> immediate parent (skip)
+                return i < 2;
+              }
+              const n = Number(seg);
+              if (n > cur[i]) return true;
+              if (n < cur[i]) return false;
+            }
+            return false;
+          };
+
+          const sortKey = name =>
+            parseSegments(name).map(s => /^\d+$/.test(s) ? Number(s) : Number.MAX_SAFE_INTEGER);
+
+          const remoteBranches = gitOut('for-each-ref', '--format=%(refname:short)', 'refs/remotes/origin/release-*')
+            .split('\n')
+            .map(line => line.replace(/^origin\//, '').trim())
+            .filter(Boolean);
+
+          const releaseTargets = remoteBranches.filter(isMergeTarget).sort((a, b) => {
+            const ka = sortKey(a);
+            const kb = sortKey(b);
+            for (let i = 0; i < 3; i++) {
+              if (ka[i] !== kb[i]) return ka[i] - kb[i];
+            }
+            return 0;
+          });
+
+          const allTargets = ['development', 'master', ...releaseTargets];
+
+          const excluded = [...new Set((EXCLUDE_TARGETS || '').split(',').map(s => s.trim()).filter(Boolean))];
+          const invalid = excluded
+            .filter(name => !allTargets.includes(name))
+            .map(name => remoteBranches.includes(name)
+              ? `${name} (the release's own line or a lower one)`
+              : `${name} (not a release branch on origin)`);
+          if (invalid.length > 0) {
+            console.error(`::error::exclude_targets names branches that aren't merge targets for v${RELEASE_NAME}: ${invalid.join(', ')}. Merge targets: ${allTargets.join(', ')}.`);
+            process.exit(1);
+          }
+
+          const targets = allTargets.filter(name => !excluded.includes(name));
+          if (targets.length === 0) {
+            console.error(`::error::exclude_targets skips every merge target (${allTargets.join(', ')}); a release must merge into at least one.`);
+            process.exit(1);
+          }
+
+          console.log(`Merge targets: ${targets.join(', ')}`);
+          if (releaseTargets.length === 0) {
+            console.log('No higher release branches to merge into.');
+          }
+          if (excluded.length > 0) {
+            console.log(`Skipped: ${excluded.join(', ')}`);
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+              `Skipped merge targets for v${RELEASE_NAME}: ${excluded.join(', ')}. They won't get this release until a later one is merged into them.\n`);
+          }
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `targets=${targets.join(',')}\n`);
           NODE
 
       - name: Create release branch
@@ -207,6 +305,7 @@ jobs:
         env:
           RELEASE_NAME: ${{ steps.release.outputs.name }}
           TRELLO_CARD_ID: ${{ steps.trello.outputs.card-id }}
+          MERGE_TARGETS: ${{ steps.targets.outputs.targets }}
         run: |
           cat > "${RUNNER_TEMP}/resolve-version-conflicts.js" <<'NODE'
           const { execSync } = require('child_process');
@@ -287,67 +386,17 @@ jobs:
           NODE
 
           node <<'NODE'
-          const { execFileSync, spawnSync } = require('child_process');
+          const { spawnSync } = require('child_process');
           const fs = require('fs');
 
-          const { RELEASE_NAME, TRELLO_CARD_ID, RUNNER_TEMP } = process.env;
+          const { RELEASE_NAME, TRELLO_CARD_ID, RUNNER_TEMP, MERGE_TARGETS } = process.env;
           const currentBranch = `release-${RELEASE_NAME}`;
           const mergeMessage = `Finish v${RELEASE_NAME} {#close ${TRELLO_CARD_ID} ${RELEASE_NAME}}`;
 
           const git = (...args) => spawnSync('git', args, { stdio: 'inherit' });
-          const gitOut = (...args) => execFileSync('git', args, { encoding: 'utf8' });
 
-          const parseSegments = name => {
-            const m = name.match(/^release-(\d+|[xy])\.(\d+|[xy])\.(\d+|[xy])$/);
-            return m ? [m[1], m[2], m[3]] : null;
-          };
-
-          const currentSegs = parseSegments(currentBranch);
-          if (!currentSegs || currentSegs.some(s => !/^\d+$/.test(s))) {
-            console.error(`Current release branch ${currentBranch} must have numeric segments.`);
-            process.exit(1);
-          }
-          const cur = currentSegs.map(Number);
-
-          const isMergeTarget = name => {
-            if (name === currentBranch) return false;
-            const segs = parseSegments(name);
-            if (!segs) return false;
-            for (let i = 0; i < 3; i++) {
-              const seg = segs[i];
-              if (seg === 'x' || seg === 'y') {
-                // wildcard at major or minor -> ancestor (merge); at patch with prior numeric matches -> immediate parent (skip)
-                return i < 2;
-              }
-              const n = Number(seg);
-              if (n > cur[i]) return true;
-              if (n < cur[i]) return false;
-            }
-            return false;
-          };
-
-          const sortKey = name =>
-            parseSegments(name).map(s => /^\d+$/.test(s) ? Number(s) : Number.MAX_SAFE_INTEGER);
-
-          const remoteBranches = gitOut('for-each-ref', '--format=%(refname:short)', 'refs/remotes/origin/release-*')
-            .split('\n')
-            .map(line => line.replace(/^origin\//, '').trim())
-            .filter(Boolean);
-
-          const releaseTargets = remoteBranches.filter(isMergeTarget).sort((a, b) => {
-            const ka = sortKey(a);
-            const kb = sortKey(b);
-            for (let i = 0; i < 3; i++) {
-              if (ka[i] !== kb[i]) return ka[i] - kb[i];
-            }
-            return 0;
-          });
-
-          const targets = ['development', 'master', ...releaseTargets];
+          const targets = (MERGE_TARGETS || '').split(',').filter(Boolean);
           console.log(`Merge targets: ${targets.join(', ')}`);
-          if (releaseTargets.length === 0) {
-            console.log('No higher release branches to merge into.');
-          }
 
           const failures = [];
           const successes = [];
