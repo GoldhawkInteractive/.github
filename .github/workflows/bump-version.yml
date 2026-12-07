@@ -230,6 +230,24 @@ jobs:
             return response;
           };
 
+          // The board has more open cards than Trello returns in one request (API_TOO_MANY_CARDS_REQUESTED),
+          // so read them in pages of 1000, each starting below the oldest card id of the page before.
+          const fetchOpenCards = async () => {
+            const cards = [];
+            let before = null;
+            for (;;) {
+              const pageUrl = new URL(cardsUrl);
+              pageUrl.searchParams.set('limit', '1000');
+              if (before) pageUrl.searchParams.set('before', before);
+              const page = await (await trelloFetch(pageUrl)).json();
+              cards.push(...page);
+              if (page.length < 1000) return cards;
+              const oldest = page.reduce((min, card) => (card.id < min ? card.id : min), page[0].id);
+              if (before && oldest >= before) throw new Error('Trello card paging did not advance.');
+              before = oldest;
+            }
+          };
+
           (async () => {
             const listsUrl = new URL(`https://api.trello.com/1/boards/${TRELLO_BOARD_ID}/lists`);
             listsUrl.searchParams.set('key', TRELLO_KEY);
@@ -260,8 +278,7 @@ jobs:
               throw new Error(`Unable to locate an open list on board ${TRELLO_BOARD_ID} to create card "${cardName}".`);
             }
 
-            const cardsResponse = await trelloFetch(cardsUrl);
-            const cards = await cardsResponse.json();
+            const cards = await fetchOpenCards();
             const validListIds = completeLists.length ? new Set(completeLists.map(list => list.id)) : new Set();
             const match = cards.find(card => {
               if (!card || card.name !== cardName) {
@@ -288,8 +305,7 @@ jobs:
             // Wait for other concurrent runners to finish their creates, then dedup
             await new Promise(resolve => setTimeout(resolve, 5000));
 
-            const recheckResponse = await trelloFetch(cardsUrl);
-            const allCards = await recheckResponse.json();
+            const allCards = await fetchOpenCards();
             const duplicates = allCards
               .filter(card => card && card.name === cardName)
               .sort((a, b) => a.id.localeCompare(b.id));
