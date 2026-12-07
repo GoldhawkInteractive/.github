@@ -272,11 +272,25 @@ jobs:
             const branchLane = branchLeaf
               ? openLists.find(L => typeof L.name === 'string' && normalize(L.name) === normalize(branchLeaf))
               : null;
-            const targetList = branchLane || completeLists[0] || openLists[0];
-
-            if (!targetList) {
-              throw new Error(`Unable to locate an open list on board ${TRELLO_BOARD_ID} to create card "${cardName}".`);
+            // Each version gets its own list, named "8.1.0" and renamed later to e.g. "8.1.0 [MAIN]". Make it when
+            // missing, just left of the leftmost version list, so the version lists stay newest-first.
+            const isVersionList = L => typeof L.name === 'string' && /^\d+\.\d+\.\d+(\s|$)/.test(L.name);
+            let versionList = openLists.find(L => isVersionList(L) && normalize(L.name).split(' ')[0] === VERSION);
+            if (!versionList) {
+              const firstVersion = openLists.findIndex(isVersionList);
+              const pos = firstVersion > 0
+                ? (openLists[firstVersion - 1].pos + openLists[firstVersion].pos) / 2
+                : (firstVersion === 0 ? 'top' : 'bottom');
+              const createListUrl = new URL('https://api.trello.com/1/lists');
+              createListUrl.searchParams.set('key', TRELLO_KEY);
+              createListUrl.searchParams.set('token', TRELLO_TOKEN);
+              createListUrl.searchParams.set('idBoard', TRELLO_BOARD_ID);
+              createListUrl.searchParams.set('name', VERSION);
+              createListUrl.searchParams.set('pos', String(pos));
+              versionList = await (await trelloFetch(createListUrl, { method: 'POST' })).json();
+              console.log(`Created Trello list "${VERSION}".`);
             }
+            const targetList = branchLane || completeLists[0] || versionList;
 
             const cards = await fetchOpenCards();
             const validListIds = completeLists.length ? new Set(completeLists.map(list => list.id)) : new Set();
