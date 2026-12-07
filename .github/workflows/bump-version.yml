@@ -284,7 +284,8 @@ jobs:
               const createListUrl = new URL('https://api.trello.com/1/lists');
               createListUrl.searchParams.set('key', TRELLO_KEY);
               createListUrl.searchParams.set('token', TRELLO_TOKEN);
-              createListUrl.searchParams.set('idBoard', TRELLO_BOARD_ID);
+              // TRELLO_BOARD_ID can be the board's short link, which list creation rejects; lists carry the full id.
+              createListUrl.searchParams.set('idBoard', openLists[0].idBoard);
               createListUrl.searchParams.set('name', VERSION);
               createListUrl.searchParams.set('pos', String(pos));
               versionList = await (await trelloFetch(createListUrl, { method: 'POST' })).json();
